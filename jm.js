@@ -9,34 +9,38 @@ class JM extends ComicSource {
     // unique id of the source
     key = "jm"
 
-    version = "1.4.1"
+    version = "1.4.2"
 
     minAppVersion = "1.5.0"
 
-    static jmVersion = "2.0.16"
+    static jmVersion = "2.1.14"
 
     static jmPkgName = "com.example.app"
 
     // update url
-    url = "https://cdn.jsdelivr.net/gh/ArturiaSR/Venera-Next-sources@jm-v1.4.1/jm.js"
+    url = "https://cdn.jsdelivr.net/gh/ArturiaSR/Venera-Next-sources@jm-v1.4.2/jm.js"
 
     dailyCheckInInProgress = false
 
+    activeAutoDomain = null
+
+    routeTestPromise = null
+
     static fallbackServers = [
-        "www.cdntwice.org",
-        "www.cdnsha.org",
-        "www.cdnaspa.cc",
-        "www.cdnntr.cc",
+        "www.cdngwc.net",
+        "www.cdngwc.club",
+        "www.cdnutc.cc",
+        "www.cdnutc.club",
     ];
 
     static apiDomains = [
-        "www.cdntwice.org",
-        "www.cdnsha.org",
-        "www.cdnaspa.cc",
-        "www.cdnntr.cc",
+        "www.cdngwc.net",
+        "www.cdngwc.club",
+        "www.cdnutc.cc",
+        "www.cdnutc.club",
     ];
 
-    static imageUrl = "https://cdn-msp.jmapinodeudzn.net"
+    static imageUrl = "https://cdn-msp.jmdanjonproxy.vip"
 
     static ua = "Mozilla/5.0 (Linux; Android 10; K; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/130.0.0.0 Mobile Safari/537.36"
 
@@ -44,14 +48,54 @@ class JM extends ComicSource {
         return JM.ua;
     }
 
-    get baseUrl() {
-        let rawIndex = parseInt(this.loadSetting('apiDomain'));
+    getAvailableDomains() {
+        return (JM.apiDomains && JM.apiDomains.length > 0) ? JM.apiDomains : JM.fallbackServers;
+    }
+
+    getCurrentDomain() {
+        const domains = this.getAvailableDomains();
+        const setting = this.loadSetting('apiDomain') || 'auto';
+
+        // If user explicitly applied a route from the speed test dialog, honor it until apiDomain setting changes
+        const overrideFor = this.loadData('overrideForSetting');
+        const overrideDomain = this.loadData('overrideDomain');
+        if (overrideDomain && overrideFor === setting && domains.includes(overrideDomain)) {
+            return overrideDomain;
+        }
+
+        if (setting === 'auto') {
+            if (this.activeAutoDomain && domains.includes(this.activeAutoDomain)) {
+                return this.activeAutoDomain;
+            }
+            const savedBest = this.loadData('bestApiDomain');
+            if (savedBest && domains.includes(savedBest)) {
+                this.activeAutoDomain = savedBest;
+                return savedBest;
+            }
+            return domains[0];
+        }
+
+        let rawIndex = parseInt(setting);
         let index = (!isNaN(rawIndex) && rawIndex > 0) ? rawIndex - 1 : 0;
-        const domains = (JM.apiDomains && JM.apiDomains.length > 0) ? JM.apiDomains : JM.fallbackServers;
         if (index < 0 || index >= domains.length) {
             index = 0;
         }
-        return `https://${domains[index]}`;
+        return domains[index];
+    }
+
+    applySelectedDomain(domain, isManualOverride = false) {
+        if (!domain) return;
+        this.activeAutoDomain = domain;
+        this.saveData('bestApiDomain', domain);
+        if (isManualOverride) {
+            const setting = this.loadSetting('apiDomain') || 'auto';
+            this.saveData('overrideDomain', domain);
+            this.saveData('overrideForSetting', setting);
+        }
+    }
+
+    get baseUrl() {
+        return `https://${this.getCurrentDomain()}`;
     }
 
     get imageUrl() {
@@ -68,6 +112,10 @@ class JM extends ComicSource {
 
     isNum(str) {
         return /^\d+$/.test(str)
+    }
+
+    sleep(ms) {
+        return new Promise((resolve) => setTimeout(resolve, ms));
     }
 
     fitToRow(list, max = 28) {
@@ -98,9 +146,6 @@ class JM extends ComicSource {
     }
 
     getApiHeaders(time) {
-        if (this.loadSetting("dailyCheckInTask") && !this.dailyCheckInInProgress && this.isLogged) {
-            this.dailyCheckIn(true).catch(() => {});
-        }
         const jmAuthKey = "18comicAPPContent"
         let token = Convert.md5(Convert.encodeUtf8(`${time}${jmAuthKey}`))
 
@@ -148,9 +193,213 @@ class JM extends ComicSource {
                 await this.refreshApiDomains(false);
             } catch (error) {}
         }
+
+        const setting = this.loadSetting('apiDomain') || 'auto';
+        const autoSelect = this.loadSetting('autoSelectDomainOnStart') !== false;
+        if (autoSelect && setting === 'auto') {
+            try {
+                const best = await this.testApiDomains(false);
+                if (best && best.imgHost) {
+                    this.overwriteImgUrl(best.imgHost);
+                    return;
+                }
+            } catch (error) {}
+        }
+
         try {
             await this.refreshImgUrl(false);
         } catch (error) {}
+    }
+
+    /**
+     * Probe a single API domain for reliability (success rate) and latency.
+     * @param domain {string}
+     * @param rounds {number}
+     * @returns {Promise<{domain: string, okCount: number, rounds: number, avgMs: number, lastStatus: number|string, imgHost: string|null}>}
+     */
+    async probeDomain(domain, rounds = 2) {
+        const imgIndex = this.loadSetting('imageStream') || '1';
+        const kJmSecret = "185Hcomic3PAPP7R";
+        let okCount = 0;
+        let totalMs = 0;
+        let lastStatus = 0;
+        let imgHost = null;
+
+        for (let i = 0; i < rounds; i++) {
+            const start = Date.now();
+            const time = Math.floor(start / 1000);
+            const url = `https://${domain}/setting?app_img_shunt=${imgIndex}&express=`;
+            try {
+                const res = await Promise.race([
+                    Network.get(url, this.getApiHeaders(time)),
+                    this.sleep(6000).then(() => { throw new Error("TIMEOUT"); })
+                ]);
+                const elapsed = Date.now() - start;
+                lastStatus = res.status;
+                if (res.status === 200) {
+                    const json = JSON.parse(res.body);
+                    if (typeof json.data === 'string') {
+                        const decrypted = this.convertData(json.data, `${time}${kJmSecret}`);
+                        const setting = JSON.parse(decrypted);
+                        if (setting && typeof setting === 'object') {
+                            okCount++;
+                            totalMs += elapsed;
+                            if (!imgHost && setting["img_host"]) {
+                                imgHost = setting["img_host"];
+                            }
+                        }
+                    }
+                }
+            } catch (err) {
+                lastStatus = (err && err.message === "TIMEOUT") ? "TIMEOUT" : "ERR";
+            }
+        }
+
+        return {
+            domain: domain,
+            okCount: okCount,
+            rounds: rounds,
+            avgMs: okCount > 0 ? Math.round(totalMs / okCount) : 99999,
+            lastStatus: lastStatus,
+            imgHost: imgHost,
+        };
+    }
+
+    /**
+     * Test all candidate API domains and pick the healthiest/fastest one.
+     * @param interactive {boolean} - true when triggered manually from source settings
+     */
+    async testApiDomains(interactive = false) {
+        if (!interactive && this.routeTestPromise) {
+            return this.routeTestPromise;
+        }
+
+        const runTest = async () => {
+            let cancelled = false;
+            let loadingId = null;
+
+            if (interactive) {
+                loadingId = UI.showLoading(() => {
+                    cancelled = true;
+                    UI.showMessage(this.translate("Route test cancelled"));
+                });
+            }
+
+            try {
+                const domains = this.getAvailableDomains();
+                const results = await Promise.all(
+                    domains.map((domain, idx) =>
+                        this.probeDomain(domain, 2).then((r) => ({ ...r, index: idx + 1 }))
+                    )
+                );
+
+                if (cancelled) return null;
+
+                const ranked = [...results].sort((a, b) => {
+                    if (b.okCount !== a.okCount) return b.okCount - a.okCount;
+                    return a.avgMs - b.avgMs;
+                });
+
+                const best = ranked.length > 0 && ranked[0].okCount > 0 ? ranked[0] : null;
+
+                if (!interactive) {
+                    if (best) {
+                        this.applySelectedDomain(best.domain, false);
+                    }
+                    return best;
+                }
+
+                if (loadingId !== null) {
+                    UI.cancelLoading(loadingId);
+                    loadingId = null;
+                }
+
+                const currentDomain = this.getCurrentDomain();
+                let report = "";
+                for (let r of results) {
+                    const isBest = best && best.domain === r.domain;
+                    let statusText = "";
+                    if (r.okCount === r.rounds) {
+                        statusText = `${this.translate("Healthy")} (${r.okCount}/${r.rounds}) | ${r.avgMs}ms`;
+                    } else if (r.okCount > 0) {
+                        statusText = `${this.translate("Unstable")} (${r.okCount}/${r.rounds}) | ${r.avgMs}ms`;
+                    } else {
+                        statusText = `${this.translate("Unavailable")} (0/${r.rounds}, ${r.lastStatus})`;
+                    }
+                    report += `${this.translate("Route")}${r.index}: ${r.domain}${isBest ? ` ★${this.translate("Recommended")}` : ""}\n${statusText}\n\n`;
+                }
+                report += `${this.translate("Current Route")}: ${currentDomain}`;
+
+                const actions = [
+                    {
+                        text: this.translate("Close"),
+                        callback: () => {}
+                    },
+                    {
+                        text: this.translate("Choose Route"),
+                        callback: async () => {
+                            const optionLabels = results.map((r) => {
+                                const tag = r.okCount > 0 ? `${r.okCount}/${r.rounds} ${r.avgMs}ms` : `${r.lastStatus}`;
+                                return `${this.translate("Route")}${r.index}: ${r.domain} (${tag})`;
+                            });
+                            const curIdx = Math.max(0, results.findIndex((r) => r.domain === currentDomain));
+                            const picked = await UI.showSelectDialog(
+                                this.translate("Choose Route"),
+                                optionLabels,
+                                curIdx
+                            );
+                            if (picked !== null && picked >= 0 && picked < results.length) {
+                                const target = results[picked];
+                                this.applySelectedDomain(target.domain, true);
+                                if (target.imgHost) {
+                                    this.overwriteImgUrl(target.imgHost);
+                                } else {
+                                    this.refreshImgUrl(false).catch(() => {});
+                                }
+                                UI.showMessage(`${this.translate("Switched to")}: ${target.domain}`);
+                            }
+                        }
+                    }
+                ];
+
+                if (best) {
+                    actions.push({
+                        text: this.translate("Apply Best"),
+                        style: "filled",
+                        callback: () => {
+                            this.applySelectedDomain(best.domain, true);
+                            if (best.imgHost) {
+                                this.overwriteImgUrl(best.imgHost);
+                            } else {
+                                this.refreshImgUrl(false).catch(() => {});
+                            }
+                            UI.showMessage(`${this.translate("Switched to")}: ${best.domain}`);
+                        }
+                    });
+                }
+
+                UI.showDialog(
+                    this.translate("Route Test Result"),
+                    report,
+                    actions
+                );
+
+                return best;
+            } finally {
+                if (loadingId !== null) {
+                    UI.cancelLoading(loadingId);
+                }
+            }
+        };
+
+        if (!interactive) {
+            this.routeTestPromise = runTest().finally(() => {
+                this.routeTestPromise = null;
+            });
+            return this.routeTestPromise;
+        }
+
+        return runTest();
     }
 
     /**
@@ -171,12 +420,16 @@ class JM extends ComicSource {
             res = null;
         }
         if (res && res.status === 200) {
-            let data = this.convertData(await res.text(), domainSecret)
-            let json = JSON.parse(data)
-            if (json["Server"]) {
-                title = "Update Success"
-                message = "\n"
-                servers = json["Server"].slice(0, 4)
+            try {
+                let data = this.convertData(await res.text(), domainSecret)
+                let json = JSON.parse(data)
+                if (json["Server"]) {
+                    title = "Update Success"
+                    message = "\n"
+                    servers = json["Server"].slice(0, 4)
+                }
+            } catch (error) {
+                servers = []
             }
         }
         if (servers.length === 0) {
@@ -199,9 +452,13 @@ class JM extends ComicSource {
                     },
                     {
                         text: "Apply",
-                        callback: () => {
+                        callback: async () => {
                             this.overwriteApiDomains(domains)
-                            this.refreshImgUrl(true)
+                            if ((this.loadSetting('apiDomain') || 'auto') === 'auto') {
+                                await this.testApiDomains(true)
+                            } else {
+                                await this.refreshImgUrl(true)
+                            }
                         }
                     }
                 ]
@@ -216,7 +473,7 @@ class JM extends ComicSource {
      * @param showMessage {boolean}
      */
     async refreshImgUrl(showMessage) {
-        let index = this.loadSetting('imageStream')
+        let index = this.loadSetting('imageStream') || '1'
         let res = await this.get(
             `${this.baseUrl}/setting?app_img_shunt=${index}&express=`
         )
@@ -279,74 +536,162 @@ class JM extends ComicSource {
         return res.substring(start, end + 1)
     }
 
+    isRetryableStatus(status) {
+        return status === 500 || status === 502 || status === 503 || status === 504 || status === 429;
+    }
+
+    scheduleAutoCheckIn(path) {
+        if (!this.loadSetting("dailyCheckInTask") || this.dailyCheckInInProgress || !this.isLogged) {
+            return;
+        }
+        if (
+            path.startsWith('/login') ||
+            path.startsWith('/setting') ||
+            path.startsWith('/daily')
+        ) {
+            return;
+        }
+        const uid = this.loadData("uid");
+        if (!uid) return;
+        const lastCheckInDate = this.loadData("lastCheckInDate");
+        const today = new Date().toLocaleDateString('zh-CN');
+        if (lastCheckInDate && lastCheckInDate === today) return;
+
+        this.dailyCheckIn(true).catch(() => {});
+    }
+
+    /**
+     * Unified request helper with 5xx same-domain retry and multi-route failover.
+     * @param method {'GET' | 'POST'}
+     * @param url {string}
+     * @param body {string | null}
+     * @param allowFailover {boolean}
+     * @returns {Promise<string>}
+     */
+    async request(method, url, body = null, allowFailover = true) {
+        const kJmSecret = "185Hcomic3PAPP7R";
+        const match = url.match(/^https?:\/\/([^/]+)(\/.*)?$/);
+        const primaryDomain = match ? match[1] : this.getCurrentDomain();
+        const path = match ? (match[2] || "/") : url;
+
+        const allDomains = this.getAvailableDomains();
+        const candidateDomains = [primaryDomain];
+        if (allowFailover) {
+            for (let d of allDomains) {
+                if (d && !candidateDomains.includes(d)) {
+                    candidateDomains.push(d);
+                }
+            }
+        }
+
+        let lastError = null;
+        let lastStatus = 0;
+
+        for (let dIdx = 0; dIdx < candidateDomains.length; dIdx++) {
+            const domain = candidateDomains[dIdx];
+            const isPrimary = dIdx === 0;
+            // Retry more times on the primary domain first to preserve login cookies
+            const maxAttempts = isPrimary ? 3 : 2;
+            const targetUrl = `https://${domain}${path}`;
+
+            for (let attempt = 0; attempt < maxAttempts; attempt++) {
+                if (attempt > 0) {
+                    await this.sleep(250 * attempt);
+                }
+
+                const time = Math.floor(Date.now() / 1000);
+                const headers = method === 'POST'
+                    ? { ...this.getApiHeaders(time), "Content-Type": "application/x-www-form-urlencoded" }
+                    : this.getApiHeaders(time);
+
+                let res;
+                try {
+                    res = method === 'POST'
+                        ? await Network.post(targetUrl, headers, body)
+                        : await Network.get(targetUrl, headers);
+                } catch (netErr) {
+                    lastError = netErr;
+                    continue;
+                }
+
+                lastStatus = res.status;
+
+                if (res.status === 200) {
+                    let json;
+                    try {
+                        json = JSON.parse(res.body);
+                    } catch (parseErr) {
+                        lastError = parseErr;
+                        continue;
+                    }
+
+                    let data = json.data;
+                    if (typeof data === 'string') {
+                        const decoded = this.convertData(data, `${time}${kJmSecret}`);
+                        if (!isPrimary) {
+                            // Failover succeeded on a healthier route
+                            this.applySelectedDomain(domain, false);
+                        }
+                        this.scheduleAutoCheckIn(path);
+                        return decoded;
+                    }
+
+                    // Some endpoints (e.g. /daily_chk when not eligible) return {"code":200,"data":[]}
+                    if (Array.isArray(data) && data.length === 0) {
+                        return "{}";
+                    }
+
+                    throw json.errorMsg || json.msg || 'Invalid Data';
+                }
+
+                if (res.status === 401) {
+                    let message = null;
+                    try {
+                        let json = JSON.parse(res.body);
+                        message = json.errorMsg;
+                    } catch (e) {}
+
+                    if (message === "請先登入會員" && this.isLogged) {
+                        if (!isPrimary) {
+                            // Failover route is reachable; switch to it before triggering auto re-login
+                            this.applySelectedDomain(domain, false);
+                        }
+                        throw 'Login expired';
+                    }
+                    throw message ?? ('Invalid Status Code: ' + res.status);
+                }
+
+                if (this.isRetryableStatus(res.status)) {
+                    lastError = `Invalid Status Code: ${res.status}`;
+                    continue;
+                }
+
+                if (res.status === 403) {
+                    lastError = `线路暂时不可用 (403)，请在源设置中点击「测试并优选线路」切换健康线路`;
+                    break;
+                }
+
+                throw 'Invalid Status Code: ' + res.status;
+            }
+        }
+
+        if (lastStatus === 403 || this.isRetryableStatus(lastStatus)) {
+            throw `线路暂时不可用 (${lastStatus})，请在源设置中点击「测试并优选线路」或刷新域名列表`;
+        }
+        throw lastError ? String(lastError) : 'Network Request Failed';
+    }
+
     /**
      *
      * @param url {string}
      * @returns {Promise<string>}
      */
     async get(url) {
-        let time = Math.floor(Date.now() / 1000)
-        let kJmSecret = "185Hcomic3PAPP7R"
-        let res = await Network.get(url, this.getApiHeaders(time))
-        if(res.status !== 200) {
-            if(res.status === 401) {
-                try {
-                    let json = JSON.parse(res.body)
-                    let message = json.errorMsg
-                    if(message === "請先登入會員" && this.isLogged) {
-                        throw 'Login expired'
-                    }
-                    throw message ?? 'Invalid Status Code: ' + res.status
-                } catch (e) {
-                    if (e === 'Login expired') throw e;
-                    throw 'Invalid Status Code: ' + res.status;
-                }
-            }
-            if (res.status === 403 || res.status === 503) {
-                throw `线路暂时不可用 (${res.status})，请在源设置中尝试切换分流或刷新域名列表`;
-            }
-            throw 'Invalid Status Code: ' + res.status
-        }
-        let json = JSON.parse(res.body)
-        let data = json.data
-        if(typeof data !== 'string') {
-            throw 'Invalid Data'
-        }
-        return this.convertData(data, `${time}${kJmSecret}`)
+        return this.request('GET', url, null, true);
     }
 
-    async post(url, body) {
-        let time = Math.floor(Date.now() / 1000)
-        let kJmSecret = "185Hcomic3PAPP7R"
-        let res = await Network.post(url, {
-            ...this.getApiHeaders(time),
-            "Content-Type": "application/x-www-form-urlencoded"
-        }, body)
-        if(res.status !== 200) {
-            if(res.status === 401) {
-                try {
-                    let json = JSON.parse(res.body)
-                    let message = json.errorMsg
-                    if(message === "請先登入會員" && this.isLogged) {
-                        throw 'Login expired'
-                    }
-                    throw message ?? 'Invalid Status Code: ' + res.status
-                } catch (e) {
-                    if (e === 'Login expired') throw e;
-                    throw 'Invalid Status Code: ' + res.status;
-                }
-            }
-            if (res.status === 403 || res.status === 503) {
-                throw `线路暂时不可用 (${res.status})，请在源设置中尝试切换分流或刷新域名列表`;
-            }
-            throw 'Invalid Status Code: ' + res.status
-        }
-        let json = JSON.parse(res.body)
-        let data = json.data
-        if(typeof data !== 'string') {
-            throw 'Invalid Data'
-        }
-        return this.convertData(data, `${time}${kJmSecret}`)
+    async post(url, body, allowFailover = false) {
+        return this.request('POST', url, body, allowFailover);
     }
 
     async dailyCheckIn(isTask = false) {
@@ -371,18 +716,21 @@ class JM extends ComicSource {
             }
             const uid = this.loadData("uid")
             if (!uid) {
+                if (isTask) return
                 throwError("Invalid uid, please login again")
             }
             const checkRecordRes = await this.get(`${this.baseUrl}/daily?user_id=${uid}`)
             const checkRecord = JSON.parse(checkRecordRes)
             if (!('daily_id' in checkRecord)) {
+                if (isTask) return
                 throwError("Invalid daily_id, check-in failed")
             }
             const daily_id = checkRecord.daily_id
             const checkResultRes = await this.post(`${this.baseUrl}/daily_chk`, `user_id=${uid}&daily_id=${daily_id}`)
             const checkResult = JSON.parse(checkResultRes)
-            if (!checkResult.msg) {
-                throwError("Invalid check-in result, check-in failed")
+            if (!checkResult || !checkResult.msg) {
+                if (isTask) return
+                throwError("Check-in failed, please re-login or try again later")
             }
             if (!isTask) {
                 UI.showMessage(checkResult.msg)
@@ -404,7 +752,8 @@ class JM extends ComicSource {
         login: async (account, pwd) => {
             let res = await this.post(
                 `${this.baseUrl}/login`,
-                `username=${encodeURIComponent(account)}&password=${encodeURIComponent(pwd)}`
+                `username=${encodeURIComponent(account)}&password=${encodeURIComponent(pwd)}`,
+                true
             )
             let json = JSON.parse(res)
             if (json.status === "fail" || json.errorMsg) {
@@ -422,8 +771,8 @@ class JM extends ComicSource {
         logout: () => {
             this.deleteData("uid");
             this.deleteData("lastCheckInDate");
-            const domains = (JM.apiDomains && JM.apiDomains.length > 0) ? JM.apiDomains : JM.fallbackServers;
-            for (let url of domains) {
+            const domainSet = new Set([...this.getAvailableDomains(), ...JM.fallbackServers]);
+            for (let url of domainSet) {
                 Network.deleteCookies(url)
                 Network.deleteCookies(`https://${url}`)
             }
@@ -1083,6 +1432,17 @@ class JM extends ComicSource {
     ```
      */
     settings = {
+        testDomains: {
+            title: "Test & Select Route",
+            type: "callback",
+            buttonText: "Test",
+            callback: () => this.testApiDomains(true)
+        },
+        autoSelectDomainOnStart: {
+            title: "Auto Select Best Route on Startup",
+            type: "switch",
+            default: true,
+        },
         refreshDomains: {
             title: "Refresh Domain List",
             type: "callback",
@@ -1099,6 +1459,10 @@ class JM extends ComicSource {
             type: "select",
             options: [
                 {
+                    value: 'auto',
+                    text: 'Auto (Best Route)',
+                },
+                {
                     value: '1',
                 },
                 {
@@ -1111,7 +1475,7 @@ class JM extends ComicSource {
                     value: '4',
                 },
             ],
-            default: "1",
+            default: "auto",
         },
         imageStream: {
             title: "Image Stream",
@@ -1163,6 +1527,22 @@ class JM extends ComicSource {
     // [Optional] translations for the strings in this config
     translation = {
         'zh_CN': {
+            'Test & Select Route': '测试并优选线路',
+            'Test': '测速',
+            'Auto Select Best Route on Startup': '启动时自动选择最优线路',
+            'Auto (Best Route)': '自动优选',
+            'Route Test Result': '线路测速结果',
+            'Route test cancelled': '已取消线路测速',
+            'Route': '线路',
+            'Healthy': '正常',
+            'Unstable': '不稳定',
+            'Unavailable': '不可用',
+            'Recommended': '推荐',
+            'Current Route': '当前线路',
+            'Close': '关闭',
+            'Choose Route': '手动选择',
+            'Apply Best': '应用最优',
+            'Switched to': '已切换至',
             'Refresh Domain List': '刷新域名列表',
             'Refresh': '刷新',
             'Refresh Domain List on Startup': '启动时刷新域名列表',
@@ -1182,6 +1562,22 @@ class JM extends ComicSource {
             'View': '浏览量',
         },
         'zh_TW': {
+            'Test & Select Route': '測試並優選線路',
+            'Test': '測速',
+            'Auto Select Best Route on Startup': '啟動時自動選擇最優線路',
+            'Auto (Best Route)': '自動優選',
+            'Route Test Result': '線路測速結果',
+            'Route test cancelled': '已取消線路測速',
+            'Route': '線路',
+            'Healthy': '正常',
+            'Unstable': '不穩定',
+            'Unavailable': '不可用',
+            'Recommended': '推薦',
+            'Current Route': '當前線路',
+            'Close': '關閉',
+            'Choose Route': '手動選擇',
+            'Apply Best': '套用最優',
+            'Switched to': '已切換至',
             'Refresh Domain List': '刷新域名列表',
             'Refresh': '刷新',
             'Refresh Domain List on Startup': '啟動時刷新域名列表',

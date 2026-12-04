@@ -1,5 +1,13 @@
 [
   {
+    "name": "禁漫天堂",
+    "key": "jm",
+    "version": "1.4.2",
+    "url": "https://cdn.jsdelivr.net/gh/ArturiaSR/Venera-Next-sources@jm-v1.4.2/jm.js",
+    "fileName": "jm.js",
+    "description": "禁漫天堂 (R18), 支持启动自动优选线路与手动测速"
+  },
+  {
     "name": "漫蛙吧",
     "key": "manwaba",
     "version": "1.0.0",
