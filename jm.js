@@ -9,7 +9,7 @@ class JM extends ComicSource {
     // unique id of the source
     key = "jm"
 
-    version = "1.4.3"
+    version = "1.4.4"
 
     minAppVersion = "1.5.0"
 
@@ -18,7 +18,7 @@ class JM extends ComicSource {
     static jmPkgName = "com.example.app"
 
     // update url
-    url = "https://cdn.jsdelivr.net/gh/ArturiaSR/Venera-Next-sources@jm-v1.4.3/jm.js"
+    url = "https://cdn.jsdelivr.net/gh/ArturiaSR/Venera-Next-sources@jm-v1.4.4/jm.js"
 
     dailyCheckInInProgress = false
 
@@ -212,56 +212,81 @@ class JM extends ComicSource {
     }
 
     /**
-     * Probe a single API domain for reliability (success rate) and latency.
+     * Probe a single API domain for BOTH basic API (/setting) and chapter image availability (/chapter).
+     * Filters out "half-broken" routes that return 200 on /setting but empty images:[] on /chapter.
      * @param domain {string}
-     * @param rounds {number}
-     * @returns {Promise<{domain: string, okCount: number, rounds: number, avgMs: number, lastStatus: number|string, imgHost: string|null}>}
+     * @returns {Promise<{domain: string, okCount: number, rounds: number, settingOk: boolean, chapterOk: boolean, avgMs: number, lastStatus: number|string, imgHost: string|null}>}
      */
-    async probeDomain(domain, rounds = 2) {
+    async probeDomain(domain) {
         const imgIndex = this.loadSetting('imageStream') || '1';
         const kJmSecret = "185Hcomic3PAPP7R";
-        let okCount = 0;
-        let totalMs = 0;
-        let lastStatus = 0;
-        let imgHost = null;
+        const probeChapterId = "422866";
 
-        for (let i = 0; i < rounds; i++) {
-            const start = Date.now();
-            const time = Math.floor(start / 1000);
-            const url = `https://${domain}/setting?app_img_shunt=${imgIndex}&express=`;
-            try {
-                const res = await Promise.race([
-                    Network.get(url, this.getApiHeaders(time)),
-                    this.sleep(6000).then(() => { throw new Error("TIMEOUT"); })
-                ]);
-                const elapsed = Date.now() - start;
-                lastStatus = res.status;
-                if (res.status === 200) {
-                    const json = JSON.parse(res.body);
-                    if (typeof json.data === 'string') {
-                        const decrypted = this.convertData(json.data, `${time}${kJmSecret}`);
-                        const setting = JSON.parse(decrypted);
-                        if (setting && typeof setting === 'object') {
-                            okCount++;
-                            totalMs += elapsed;
-                            if (!imgHost && setting["img_host"]) {
-                                imgHost = setting["img_host"];
+        const probeOnce = async (path, validator) => {
+            const maxAttempts = 3;
+            for (let attempt = 0; attempt < maxAttempts; attempt++) {
+                if (attempt > 0) {
+                    await this.sleep(200);
+                }
+                const start = Date.now();
+                const time = Math.floor(start / 1000);
+                const url = `https://${domain}${path}`;
+                try {
+                    const res = await Promise.race([
+                        Network.get(url, this.getApiHeaders(time)),
+                        this.sleep(6000).then(() => { throw new Error("TIMEOUT"); })
+                    ]);
+                    const elapsed = Date.now() - start;
+                    if (res.status === 200) {
+                        const json = JSON.parse(res.body);
+                        if (typeof json.data === 'string') {
+                            const decrypted = this.convertData(json.data, `${time}${kJmSecret}`);
+                            const parsed = JSON.parse(decrypted);
+                            const check = validator(parsed);
+                            if (check.ok) {
+                                return { ok: true, elapsed: elapsed, status: 200, extra: check.extra };
                             }
+                            return { ok: false, elapsed: elapsed, status: check.reason || "EMPTY", extra: null };
                         }
+                        return { ok: false, elapsed: elapsed, status: "EMPTY_DATA", extra: null };
+                    }
+                    if (!this.isRetryableStatus(res.status) || attempt === maxAttempts - 1) {
+                        return { ok: false, elapsed: elapsed, status: res.status, extra: null };
+                    }
+                } catch (err) {
+                    const status = (err && err.message === "TIMEOUT") ? "TIMEOUT" : "ERR";
+                    if (attempt === maxAttempts - 1) {
+                        return { ok: false, elapsed: 99999, status: status, extra: null };
                     }
                 }
-            } catch (err) {
-                lastStatus = (err && err.message === "TIMEOUT") ? "TIMEOUT" : "ERR";
             }
-        }
+            return { ok: false, elapsed: 99999, status: "ERR", extra: null };
+        };
+
+        const [settingRes, chapterRes] = await Promise.all([
+            probeOnce(`/setting?app_img_shunt=${imgIndex}&express=`, (parsed) => ({
+                ok: Boolean(parsed && typeof parsed === 'object'),
+                extra: parsed && parsed["img_host"] ? parsed["img_host"] : null,
+            })),
+            probeOnce(`/chapter?id=${probeChapterId}`, (parsed) => ({
+                ok: Boolean(parsed && Array.isArray(parsed.images) && parsed.images.length > 0),
+                reason: "NO_IMAGES",
+            })),
+        ]);
+
+        let okCount = (settingRes.ok ? 1 : 0) + (chapterRes.ok ? 1 : 0);
+        let totalMs = (settingRes.ok ? settingRes.elapsed : 0) + (chapterRes.ok ? chapterRes.elapsed : 0);
+        let lastStatus = !chapterRes.ok ? chapterRes.status : settingRes.status;
 
         return {
             domain: domain,
             okCount: okCount,
-            rounds: rounds,
+            rounds: 2,
+            settingOk: settingRes.ok,
+            chapterOk: chapterRes.ok,
             avgMs: okCount > 0 ? Math.round(totalMs / okCount) : 99999,
             lastStatus: lastStatus,
-            imgHost: imgHost,
+            imgHost: settingRes.extra || null,
         };
     }
 
@@ -289,13 +314,15 @@ class JM extends ComicSource {
                 const domains = this.getAvailableDomains();
                 const results = await Promise.all(
                     domains.map((domain, idx) =>
-                        this.probeDomain(domain, 2).then((r) => ({ ...r, index: idx + 1 }))
+                        this.probeDomain(domain).then((r) => ({ ...r, index: idx + 1 }))
                     )
                 );
 
                 if (cancelled) return null;
 
+                // Prioritize routes where chapter images actually load (chapterOk), then total okCount, then latency
                 const ranked = [...results].sort((a, b) => {
+                    if (a.chapterOk !== b.chapterOk) return a.chapterOk ? -1 : 1;
                     if (b.okCount !== a.okCount) return b.okCount - a.okCount;
                     return a.avgMs - b.avgMs;
                 });
@@ -319,12 +346,14 @@ class JM extends ComicSource {
                 for (let r of results) {
                     const isBest = best && best.domain === r.domain;
                     let statusText = "";
-                    if (r.okCount === r.rounds) {
-                        statusText = `${this.translate("Healthy")} (${r.okCount}/${r.rounds}) | ${r.avgMs}ms`;
-                    } else if (r.okCount > 0) {
+                    if (r.settingOk && r.chapterOk) {
+                        statusText = `${this.translate("Healthy")} | ${r.avgMs}ms`;
+                    } else if (r.settingOk && !r.chapterOk) {
+                        statusText = `${this.translate("Chapter Empty")} (${r.lastStatus}) | ${r.avgMs}ms`;
+                    } else if (r.chapterOk) {
                         statusText = `${this.translate("Unstable")} (${r.okCount}/${r.rounds}) | ${r.avgMs}ms`;
                     } else {
-                        statusText = `${this.translate("Unavailable")} (0/${r.rounds}, ${r.lastStatus})`;
+                        statusText = `${this.translate("Unavailable")} (${r.lastStatus})`;
                     }
                     report += `${this.translate("Route")}${r.index}: ${r.domain}${isBest ? ` ★${this.translate("Recommended")}` : ""}\n${statusText}\n\n`;
                 }
@@ -339,8 +368,13 @@ class JM extends ComicSource {
                         text: this.translate("Choose Route"),
                         callback: async () => {
                             const optionLabels = results.map((r) => {
-                                const tag = r.okCount > 0 ? `${r.okCount}/${r.rounds} ${r.avgMs}ms` : `${r.lastStatus}`;
-                                return `${this.translate("Route")}${r.index}: ${r.domain} (${tag})`;
+                                let tag = `${r.lastStatus}`;
+                                if (r.settingOk && r.chapterOk) {
+                                    tag = `${this.translate("Healthy")} ${r.avgMs}ms`;
+                                } else if (r.settingOk && !r.chapterOk) {
+                                    tag = this.translate("Chapter Empty");
+                                }
+                                return `${r.domain} (${tag})`;
                             });
                             const curIdx = Math.max(0, results.findIndex((r) => r.domain === currentDomain));
                             const picked = await UI.showSelectDialog(
@@ -1249,12 +1283,40 @@ class JM extends ComicSource {
             if (epId && epId.startsWith('jm')) {
                 epId = epId.substring(2)
             }
-            let res = await this.get(`${this.baseUrl}/chapter?id=${epId}`);
-            let data = JSON.parse(res)
-            let images = (data.images || []).map((e) => this.getImageUrl(epId, e))
-            return {
-                images: images
+            const primaryDomain = this.getCurrentDomain();
+            const domains = [primaryDomain];
+            for (let d of this.getAvailableDomains()) {
+                if (d && !domains.includes(d)) {
+                    domains.push(d);
+                }
             }
+
+            let lastErr = null;
+            for (let i = 0; i < domains.length; i++) {
+                const domain = domains[i];
+                try {
+                    // Request the specific domain without cross-domain failover inside request(),
+                    // because we explicitly fail over here when a route returns empty images:[].
+                    let res = await this.request('GET', `https://${domain}/chapter?id=${epId}`, null, false);
+                    let data = JSON.parse(res);
+                    if (Array.isArray(data.images) && data.images.length > 0) {
+                        if (i > 0) {
+                            this.applySelectedDomain(domain, false);
+                        }
+                        let images = data.images.map((e) => this.getImageUrl(epId, e));
+                        return {
+                            images: images
+                        };
+                    }
+                } catch (err) {
+                    if (err === 'Login expired') throw err;
+                    lastErr = err;
+                }
+            }
+
+            throw lastErr
+                ? String(lastErr)
+                : '该章节暂无图片或当前线路返回空章节，请在源设置中点击「测试并优选线路」切换健康线路';
         },
         /**
          * [Optional] provide configs for an image loading
@@ -1560,6 +1622,7 @@ class JM extends ComicSource {
             'Route test cancelled': '已取消线路测速',
             'Route': '线路',
             'Healthy': '正常',
+            'Chapter Empty': '章节缺图(假活)',
             'Unstable': '不稳定',
             'Unavailable': '不可用',
             'Recommended': '推荐',
@@ -1596,6 +1659,7 @@ class JM extends ComicSource {
             'Route test cancelled': '已取消線路測速',
             'Route': '線路',
             'Healthy': '正常',
+            'Chapter Empty': '章節缺圖(假活)',
             'Unstable': '不穩定',
             'Unavailable': '不可用',
             'Recommended': '推薦',
