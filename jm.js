@@ -9,7 +9,7 @@ class JM extends ComicSource {
     // unique id of the source
     key = "jm"
 
-    version = "1.4.2"
+    version = "1.4.3"
 
     minAppVersion = "1.5.0"
 
@@ -18,7 +18,7 @@ class JM extends ComicSource {
     static jmPkgName = "com.example.app"
 
     // update url
-    url = "https://cdn.jsdelivr.net/gh/ArturiaSR/Venera-Next-sources@jm-v1.4.2/jm.js"
+    url = "https://cdn.jsdelivr.net/gh/ArturiaSR/Venera-Next-sources@jm-v1.4.3/jm.js"
 
     dailyCheckInInProgress = false
 
@@ -1431,97 +1431,121 @@ class JM extends ComicSource {
     console.log(setting1Value)
     ```
      */
-    settings = {
-        testDomains: {
-            title: "Test & Select Route",
-            type: "callback",
-            buttonText: "Test",
-            callback: () => this.testApiDomains(true)
-        },
-        autoSelectDomainOnStart: {
-            title: "Auto Select Best Route on Startup",
-            type: "switch",
-            default: true,
-        },
-        refreshDomains: {
-            title: "Refresh Domain List",
-            type: "callback",
-            buttonText: "Refresh",
-            callback: () => this.refreshApiDomains(true)
-        },
-        refreshDomainsOnStart: {
-            title: "Refresh Domain List on Startup",
-            type: "switch",
-            default: true,
-        },
-        apiDomain: {
-            title: "Api Domain",
-            type: "select",
-            options: [
-                {
-                    value: 'auto',
-                    text: 'Auto (Best Route)',
-                },
-                {
-                    value: '1',
-                },
-                {
-                    value: '2',
-                },
-                {
-                    value: '3',
-                },
-                {
-                    value: '4',
-                },
-            ],
-            default: "auto",
-        },
-        imageStream: {
-            title: "Image Stream",
-            type: "select",
-            options: [
-                {
-                    value: '1',
-                },
-                {
-                    value: '2',
-                },
-                {
-                    value: '3',
-                },
-                {
-                    value: '4',
-                },
-            ],
-            default: "1",
-        },
-        favoriteOrder: {
-            title: "Favorite Order",
-            type: "select",
-            options: [
-                {
-                    value: 'mr',
-                    text: 'Add Time',
-                },
-                {
-                    value: 'mp',
-                    text: 'Update Time',
+    get settings() {
+        const domains = this.getAvailableDomains();
+        let currentSetting = 'auto';
+        let activeDomain = this.activeAutoDomain || domains[0];
+        let overrideDomain = null;
+        let overrideFor = null;
+
+        try {
+            currentSetting = this.loadSetting('apiDomain') || 'auto';
+        } catch (e) {}
+        try {
+            overrideDomain = this.loadData('overrideDomain');
+            overrideFor = this.loadData('overrideForSetting');
+            activeDomain = this.getCurrentDomain();
+        } catch (e) {}
+
+        const hasManualOverride = Boolean(
+            overrideDomain &&
+            overrideFor === currentSetting &&
+            domains.includes(overrideDomain)
+        );
+
+        const apiDomainOptions = [
+            {
+                value: 'auto',
+                text: `${this.translate('Auto (Best Route)')} (${activeDomain})`,
+            },
+            ...domains.map((domain, idx) => {
+                const value = String(idx + 1);
+                let text = domain;
+                if (hasManualOverride && currentSetting === value && overrideDomain !== domain) {
+                    text = `${domain} → ${overrideDomain}`;
                 }
-            ],
-            default: 'mr'
-        },
-        dailyCheckInTask: {
-            title: "Daily Check-in Task",
-            type: "switch",
-            default: false
-        },
-        dailyCheckIn: {
-            title: "Manual Check-In",
-            type: "callback",
-            buttonText: "Check-In",
-            callback: () => this.dailyCheckIn()
-        },
+                return {
+                    value: value,
+                    text: text,
+                };
+            }),
+        ];
+
+        return {
+            testDomains: {
+                title: "Test & Select Route",
+                type: "callback",
+                buttonText: "Test",
+                callback: () => this.testApiDomains(true)
+            },
+            autoSelectDomainOnStart: {
+                title: "Auto Select Best Route on Startup",
+                type: "switch",
+                default: true,
+            },
+            refreshDomains: {
+                title: "Refresh Domain List",
+                type: "callback",
+                buttonText: "Refresh",
+                callback: () => this.refreshApiDomains(true)
+            },
+            refreshDomainsOnStart: {
+                title: "Refresh Domain List on Startup",
+                type: "switch",
+                default: true,
+            },
+            apiDomain: {
+                title: "Api Domain",
+                type: "select",
+                options: apiDomainOptions,
+                default: "auto",
+            },
+            imageStream: {
+                title: "Image Stream",
+                type: "select",
+                options: [
+                    {
+                        value: '1',
+                    },
+                    {
+                        value: '2',
+                    },
+                    {
+                        value: '3',
+                    },
+                    {
+                        value: '4',
+                    },
+                ],
+                default: "1",
+            },
+            favoriteOrder: {
+                title: "Favorite Order",
+                type: "select",
+                options: [
+                    {
+                        value: 'mr',
+                        text: 'Add Time',
+                    },
+                    {
+                        value: 'mp',
+                        text: 'Update Time',
+                    }
+                ],
+                default: 'mr'
+            },
+            dailyCheckInTask: {
+                title: "Daily Check-in Task",
+                type: "switch",
+                default: false
+            },
+            dailyCheckIn: {
+                title: "Manual Check-In",
+                type: "callback",
+                buttonText: "Check-In",
+                callback: () => this.dailyCheckIn()
+            },
+        };
     }
 
     // [Optional] translations for the strings in this config
@@ -1531,6 +1555,7 @@ class JM extends ComicSource {
             'Test': '测速',
             'Auto Select Best Route on Startup': '启动时自动选择最优线路',
             'Auto (Best Route)': '自动优选',
+            'Applied': '已应用',
             'Route Test Result': '线路测速结果',
             'Route test cancelled': '已取消线路测速',
             'Route': '线路',
@@ -1566,6 +1591,7 @@ class JM extends ComicSource {
             'Test': '測速',
             'Auto Select Best Route on Startup': '啟動時自動選擇最優線路',
             'Auto (Best Route)': '自動優選',
+            'Applied': '已套用',
             'Route Test Result': '線路測速結果',
             'Route test cancelled': '已取消線路測速',
             'Route': '線路',
